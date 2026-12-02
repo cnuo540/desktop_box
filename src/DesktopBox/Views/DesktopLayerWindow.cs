@@ -226,6 +226,11 @@ public sealed class DesktopLayerWindow : IDisposable
     /// <summary>选中项的路径:重画(新增/删除文件)后按它把选中态搬到新磁贴上。</summary>
     private readonly HashSet<string> _selectedPaths = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>桌面层当前选中的路径(只读快照)。
+    /// Ctrl+C 必须用它 —— 桌面 loose 项只是"画在桌面上的磁贴",它们不是盒子条目,
+    /// 所以不在 MainViewModel.AllItems() 里;只查盒子那边会得到空集合 → 复制直接失效。</summary>
+    public IReadOnlyCollection<string> SelectedPaths => _selectedPaths.ToArray();
+
     /// <summary>常驻的鼠标钩子:空白处"点别处取消选中"和"拉框多选"都要靠它(见 LowLevelMouseHook)。</summary>
     private readonly Native.LowLevelMouseHook _mouseHook;
 

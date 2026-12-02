@@ -311,8 +311,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         try
         {
-            if (Directory.Exists(path)) Directory.Move(path, dest);
-            else File.Move(path, dest);
+            // 交给壳的重命名(explorer 里按 F2 走的就是它):占用/权限/长文件名都由系统处理,
+            // 并留在壳的撤销栈里;不再用 File.Move 自己拼错误处理。
+            var rc = Shell32.FileOperation(new[] { path }, dest, Shell32.FO_RENAME);
+            if (rc != 0)
+            {
+                Services.LogService.Warn("Item.Rename", $"壳重命名失败 rc={rc}: {Path.GetFileName(path)} -> {name}");
+                return null;
+            }
             return dest;
         }
         catch (Exception ex)
@@ -1229,35 +1235,139 @@ public partial class MainViewModel : ObservableObject, IDisposable
         RaiseLooseItemsChanged();
     }
 
-    /// <summary>Ctrl+C:把选中项的文件放进剪贴板(同时带上"这是我们复制的条目"标记)。
-    /// 系统图标/网址没有文件可复制,只带标记 —— 粘贴到桌面时按"移动"(出盒)处理。
-    /// 返回放进去的条目数(0 = 没选中项,或剪贴板被别的程序占用)。</summary>
-    public int CopySelectionToClipboard()
+    /// <summary>Ctrl+C:把选中项的文件放进剪贴板。
+    ///
+    /// <paramref name="looseDesktopPaths"/>:桌面层(loose 磁贴)当前选中的路径 ——
+    /// 它们不是盒子条目、不在 <see cref="AllItems"/> 里,必须由调用方从 <c>DesktopLayerWindow</c> 传进来,
+    /// 否则在桌面上按 Ctrl+C 会"什么都没放进剪贴板"(真实反馈:桌面 Ctrl+C/V 失效)。
+    ///
+    /// 剪贴板里只有<b>盒内条目</b>才带 <see cref="ItemDragDrop.CopiedItemsFormat"/> 标记:
+    /// 粘贴到桌面时按"移动"(出盒)由我们处理;桌面 loose 项不带标记 →
+    /// 交给 explorer 原生复制,它会自己生成"xxx - 副本"(用户要的行为)。
+    /// 返回放进去的文件条数。</summary>
+    public int CopySelectionToClipboard(IReadOnlyCollection<string>? looseDesktopPaths = null)
     {
         var items = GetSelectedItems();
-        if (items.Count == 0) return 0;
 
-        var files = items
+        // 盒内条目:带 FileDrop(可粘贴到资源管理器文件夹)+ 标记(粘贴到桌面=移动出盒)
+        var boxFiles = items
             .Where(ItemDragDrop.CanDragAsFile)
             .Select(i => i.TargetPath)
             .Where(p => !string.IsNullOrWhiteSpace(p))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
+        // 桌面 loose 项:走私有路径清单,不放 FileDrop(见 CopiedPathsFormat 的说明)
+        var looseFiles = new List<string>();
+        if (looseDesktopPaths is not null)
+        {
+            foreach (var p in looseDesktopPaths)
+            {
+                if (string.IsNullOrWhiteSpace(p)) continue;
+                if (!File.Exists(p) && !Directory.Exists(p)) continue;
+                if (boxFiles.Contains(p, StringComparer.OrdinalIgnoreCase)) continue;
+                if (!looseFiles.Contains(p, StringComparer.OrdinalIgnoreCase)) looseFiles.Add(p);
+            }
+        }
+
+        if (items.Count == 0 && looseFiles.Count == 0) return 0;
+
         try
         {
             var data = new DataObject();
-            if (files.Count > 0) data.SetData(DataFormats.FileDrop, files.ToArray());
-            data.SetData(ItemDragDrop.CopiedItemsFormat, items.Select(i => i.Id).ToArray());
+            if (boxFiles.Count > 0)
+            {
+                data.SetData(DataFormats.FileDrop, boxFiles.ToArray());
+                data.SetData(ItemDragDrop.CopiedItemsFormat, items.Select(i => i.Id).ToArray());
+            }
+            if (looseFiles.Count > 0)
+            {
+                data.SetData(ItemDragDrop.CopiedPathsFormat, looseFiles.ToArray());
+            }
+
             Clipboard.SetDataObject(data, copy: true);
-            Services.LogService.Info("Item.Copy", $"复制 {items.Count} 项(其中文件 {files.Count} 个)");
-            return items.Count;
+            Services.LogService.Info("Item.Copy",
+                $"复制:盒内 {boxFiles.Count} 个文件 / 桌面 {looseFiles.Count} 个(桌面走私有格式,不给 explorer FileDrop)");
+            return boxFiles.Count + looseFiles.Count;
         }
         catch (Exception ex)
         {
             Services.LogService.Warn("Item.Copy", Services.LogService.Truncate(ex.Message, 160));
             return 0;
         }
+    }
+
+    /// <summary>读剪贴板里"我们复制的桌面文件路径清单";不是我们复制过桌面文件则返回 null。</summary>
+    public static List<string>? ReadCopiedPaths()
+    {
+        try
+        {
+            if (!Clipboard.ContainsData(ItemDragDrop.CopiedPathsFormat)) return null;
+            if (Clipboard.GetData(ItemDragDrop.CopiedPathsFormat) is string[] paths && paths.Length > 0)
+                return paths.ToList();
+        }
+        catch (Exception ex)
+        {
+            Services.LogService.Warn("Item.Copy.Read", Services.LogService.Truncate(ex.Message, 120));
+        }
+        return null;
+    }
+
+    /// <summary>Ctrl+V 落在桌面上、剪贴板里是"我们复制的<b>桌面文件</b>"时,在桌面生成副本。
+    ///
+    /// 副本命名交给 **Windows 自己**(壳操作 + FOF_RENAMEONCOLLISION):
+    /// 系统会生成"xxx - 副本",再复制就是"xxx - 副本 (2)" —— 和资源管理器一模一样,
+    /// 而且跟随系统语言/习惯,不用我们猜命名规则。
+    /// 返回处理过的源条数(0 = 没有可复制的源或用户取消)。</summary>
+    public int PasteAsDuplicates(IReadOnlyCollection<string>? sources)
+    {
+        if (sources is null || sources.Count == 0)
+        {
+            Services.LogService.Info("Item.Duplicate", "剪贴板里没有桌面文件清单,跳过");
+            return 0;
+        }
+
+        var desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
+        if (string.IsNullOrWhiteSpace(desktop))
+        {
+            Services.LogService.Warn("Item.Duplicate", "取不到桌面目录,跳过");
+            return 0;
+        }
+
+        var list = sources
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Where(p => File.Exists(p) || Directory.Exists(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (list.Count == 0)
+        {
+            Services.LogService.Info("Item.Duplicate", "源都已不存在,跳过");
+            return 0;
+        }
+
+        // 复制到同一目录 + renameOnCollision:由壳自动生成"xxx - 副本"(与 explorer 的粘贴完全一致)
+        var rc = Shell32.FileOperation(list, desktop, Shell32.FO_COPY, renameOnCollision: true);
+
+        if (rc == 1223)
+        {
+            Services.LogService.Info("Item.Duplicate", "用户取消了操作");
+            return 0;
+        }
+        if (rc != 0)
+        {
+            Services.LogService.Warn("Item.Duplicate", $"壳复制失败 rc={rc}: {list.Count} 项");
+            var text = rc is 32 or 33
+                ? _localizer["dialog.move.inUse"]
+                : string.Format(_localizer["dialog.copy.failed"], $"rc={rc}");
+            ToastWindow.Show(text, opacity: 0.9);
+            return 0;
+        }
+
+        Services.LogService.Info("Item.Duplicate", $"已在桌面生成 {list.Count} 份副本(壳操作成功)");
+        RaiseLooseItemsChanged();
+        ToastWindow.Show(string.Format(_localizer["dialog.duplicate.done"], list.Count), opacity: 0.5);
+        return list.Count;
     }
 
     /// <summary>剪贴板里"由我们复制出来的条目 Id"集合;不是我们复制的返回 null。</summary>
@@ -1296,69 +1406,48 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         if (string.IsNullOrWhiteSpace(folderPath) || !Directory.Exists(folderPath)) return 0;
 
-        var done = 0;
-        var failed = 0;
-        var inUse = false;
         var folder = folderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         var folderName = Path.GetFileName(folder);
+        var list = new List<string>();
 
         foreach (var source in sources)
         {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(source)) continue;
-                if (!File.Exists(source) && !Directory.Exists(source)) continue;
+            if (string.IsNullOrWhiteSpace(source)) continue;
+            if (!File.Exists(source) && !Directory.Exists(source)) continue;
 
-                var srcFull = Path.GetFullPath(source).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                if (string.Equals(srcFull, folder, StringComparison.OrdinalIgnoreCase)) continue;   // 拖到自己身上
-                if (srcFull.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;  // 已在里面
-
-                var name = Path.GetFileName(srcFull);
-                var dest = UniqueSibling(Path.Combine(folder, name));
-                if (Directory.Exists(srcFull))
-                {
-                    if (move) Directory.Move(srcFull, dest);
-                    else CopyDirectory(srcFull, dest);
-                }
-                else if (move)
-                {
-                    File.Move(srcFull, dest);
-                }
-                else
-                {
-                    File.Copy(srcFull, dest, overwrite: false);
-                }
-
-                done++;
-                Services.LogService.Info("Item.IntoFolder", $"{(move ? "移动" : "复制")} {name} -> {folder}");
-            }
-            catch (Exception ex)
-            {
-                failed++;
-                // 共享冲突 = 文件正被别的程序打开(最常见的"拖进去没反应")
-                if (ex is IOException && (ex.HResult & 0xFFFF) is 32 or 33) inUse = true;
-                Services.LogService.Warn("Item.IntoFolder",
-                    $"{Path.GetFileName(source)}: {ex.GetType().Name} {Services.LogService.Truncate(ex.Message, 120)}");
-            }
+            var srcFull = Path.GetFullPath(source).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(srcFull, folder, StringComparison.OrdinalIgnoreCase)) continue;   // 拖到自己身上
+            if (srcFull.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;  // 已在里面
+            list.Add(srcFull);
         }
+        if (list.Count == 0) return 0;
 
-        // 失败优先报(否则用户看到的仍然是"没反应");全成功时报一句"已移进/复制进 N 项"确认落到了哪儿
-        if (failed > 0)
+        // 交给**壳的文件操作**(explorer 自己用的就是它):进度条、同名冲突对话框(替换/跳过/保留两者)、
+        // 文件被占用的系统提示、撤销栈全部与资源管理器一致 —— 不再靠我们自己拼名字/猜错误码。
+        // 这里不设 renameOnCollision:拖进文件夹遇到同名,应该由系统问"替换还是跳过"。
+        var rc = Shell32.FileOperation(list, folder, move ? Shell32.FO_MOVE : Shell32.FO_COPY);
+
+        if (rc == 1223)
         {
-            var key = inUse ? "dialog.move.inUse"
-                : move ? "dialog.move.failed" : "dialog.copy.failed";
-            var text = inUse ? _localizer[key]
-                : string.Format(_localizer[key], Services.LogService.Truncate(failed.ToString() + " 项失败", 60));
+            Services.LogService.Info("Item.IntoFolder", "用户取消了冲突/确认对话框");
+            return 0;
+        }
+        if (rc != 0)
+        {
+            Services.LogService.Warn("Item.IntoFolder", $"壳操作失败 rc={rc}: {list.Count} 项 -> {folder}");
+            var text = rc is 32 or 33
+                ? _localizer["dialog.move.inUse"]
+                : string.Format(_localizer[move ? "dialog.move.failed" : "dialog.copy.failed"], $"rc={rc}");
             ToastWindow.Show(text, opacity: 0.9);
-        }
-        else if (done > 0)
-        {
-            ToastWindow.Show(string.Format(_localizer[move ? "dialog.move.done" : "dialog.copy.done"], folderName, done),
-                opacity: 0.5);
+            return 0;
         }
 
-        if (done > 0) RaiseLooseItemsChanged();
-        return done;
+        Services.LogService.Info("Item.IntoFolder",
+            $"{(move ? "移动" : "复制")} {list.Count} 项 -> {folder}(壳操作成功)");
+        ToastWindow.Show(string.Format(_localizer[move ? "dialog.move.done" : "dialog.copy.done"], folderName, list.Count),
+            opacity: 0.5);
+        RaiseLooseItemsChanged();
+        return list.Count;
     }
 
     /// <summary>重名时在文件名后加 (2)/(3)…,不覆盖桌面上已有的同名文件。</summary>

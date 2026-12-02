@@ -103,14 +103,21 @@ public static class Shell32
         public bool fRecursive;
     }
 
-    // ===== 移到回收站(SHFileOperation):explorer 的 Delete 就是这个 =====
+    // ===== 移到回收站 / 复制 / 移动 / 重命名(SHFileOperation):explorer 这些操作就是它 =====
 
+    public const uint FO_MOVE = 1;
+    public const uint FO_COPY = 2;
     public const uint FO_DELETE = 3;
+    public const uint FO_RENAME = 4;
+
     /// <summary>进回收站(可还原)。没有它就是永久删除 —— 绝不能漏。</summary>
     public const ushort FOF_ALLOWUNDO = 0x0040;
     public const ushort FOF_NOCONFIRMATION = 0x0010;
     public const ushort FOF_SILENT = 0x0004;
     public const ushort FOF_NOERRORUI = 0x0400;
+    /// <summary>目标已存在时自动改名(Windows 自己生成"xxx - 副本")。桌面复制粘贴要的就是它。</summary>
+    public const ushort FOF_RENAMEONCOLLISION = 0x0008;
+    public const ushort FOF_NOCONFIRMMKDIR = 0x0200;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     public struct SHFILEOPSTRUCT
@@ -127,6 +134,40 @@ public static class Shell32
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern int SHFileOperationW(ref SHFILEOPSTRUCT lpFileOp);
+
+    /// <summary>用<b>壳的文件操作</b>完成复制/移动/重命名 —— 这正是资源管理器自己用的那条路,
+    /// 所以进度条、同名冲突对话框(替换/跳过/保留两者)、错误提示、撤销栈都与 explorer 一致。
+    ///
+    /// <paramref name="destination"/>:复制/移动时是目标<b>文件夹</b>;重命名时是目标<b>完整路径</b>。
+    /// <paramref name="renameOnCollision"/>:true = 同名时由 Windows 自动改名(生成"xxx - 副本"),
+    /// 桌面复制粘贴要的就是这个;false = 让壳弹标准冲突框。
+    /// 返回 Win32 错误码(0 = 成功,1223 = 用户取消)。</summary>
+    public static int FileOperation(IEnumerable<string> sources, string destination, uint function,
+        bool renameOnCollision = false, IntPtr owner = default)
+    {
+        var list = sources
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (list.Count == 0 || string.IsNullOrWhiteSpace(destination)) return 0;
+
+        int flags = FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR;
+        if (renameOnCollision) flags |= FOF_RENAMEONCOLLISION;
+        // 刻意不加 FOF_SILENT / FOF_NOERRORUI:要有进度条、冲突框、错误框,才是 explorer 的行为
+
+        var operation = new SHFILEOPSTRUCT
+        {
+            hwnd = owner,
+            wFunc = function,
+            pFrom = string.Join('\0', list) + "\0\0",
+            pTo = destination + "\0\0",
+            fFlags = (ushort)flags
+        };
+
+        var rc = SHFileOperationW(ref operation);
+        if (rc == 0 && operation.fAnyOperationsAborted) return 1223;   // ERROR_CANCELLED
+        return rc;
+    }
 
     /// <summary>把一批路径移到回收站(等同 explorer 里按 Delete)。
     /// 返回 Win32 错误码:<b>0 = 成功</b>,非 0 = 失败原因(见 <see cref="DescribeDeleteFailure"/>)。

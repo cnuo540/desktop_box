@@ -87,6 +87,8 @@
     <s:String x:Key="dialog.move.failed">Move failed: {0}</s:String>
     <s:String x:Key="dialog.copy.failed">Copy failed: {0}</s:String>
     <s:String x:Key="dialog.move.done">Moved {1} item(s) into "{0}"</s:String>
+    <s:String x:Key="dialog.duplicate.done">Copied {0} duplicate(s)</s:String>
+    <s:String x:Key="duplicate.tag">Copy</s:String>
     <s:String x:Key="dialog.copy.done">Copied {1} item(s) into "{0}"</s:String>
     <s:String x:Key="lang.auto">Auto (follow system)</s:String>
     <s:String x:Key="lang.zh-CN">简体中文</s:String>

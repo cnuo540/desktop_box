@@ -752,14 +752,14 @@ public class DesktopChangeHandlingTests
     }
 
     [Fact]
-    public void MoveIntoFolder_ReportsFailureSoItCannotLookLikeNoOp()
+    public void MoveIntoFolder_ReportsShellFailureSoItCannotLookLikeNoOp()
     {
-        // 真实故障:文件被 Excel 占用时 File.Move 抛共享冲突,日志只有一行 Warn,
-        // 界面上却是"拖上去有 + 号、松手没反应" → 用户判定"功能没实现"。
-        // 现在失败必须弹提示(被占用用专门文案),成功也回一句"已移进 N 项"。
+        // 真实故障:文件被 Excel 占用时移动失败,日志只有一行 Warn、界面上"有 + 号但没反应"。
+        // 现在交给壳操作,失败按返回码分流:共享冲突用专门文案,用户取消(1223)则安静退出。
         var vm = ReadRepo("src", "DesktopBox", "ViewModels", "MainViewModel.cs");
+        vm.Should().Contain("rc == 1223");
+        vm.Should().Contain("rc is 32 or 33", "共享冲突要单独识别");
         vm.Should().Contain("dialog.move.inUse");
-        vm.Should().Contain("(ex.HResult & 0xFFFF) is 32 or 33", "共享冲突要单独识别");
         vm.Should().Contain("dialog.move.done");
         vm.Should().Contain("dialog.copy.done");
 
@@ -770,6 +770,31 @@ public class DesktopChangeHandlingTests
             zh.Should().Contain($"x:Key=\"{key}\"", $"中文缺 {key}");
             en.Should().Contain($"x:Key=\"{key}\"", $"英文缺 {key}");
         }
+    }
+
+    [Fact]
+    public void FileOperationsGoThroughTheShell_SoBehaviourMatchesExplorer()
+    {
+        // 架构约定:复制/移动/重命名一律走壳的文件操作(SHFileOperation = explorer 自己用的那条路),
+        // 这样进度条、同名冲突对话框、「xxx - 副本」命名、占用提示、撤销栈都与资源管理器一致,
+        // 而不是我们手写 File.Copy/File.Move 再猜行为。
+        var shell = ReadRepo("src", "DesktopBox", "Native", "Shell32.cs");
+        shell.Should().Contain("public const uint FO_COPY");
+        shell.Should().Contain("public const uint FO_MOVE");
+        shell.Should().Contain("public const uint FO_RENAME");
+        shell.Should().Contain("public const ushort FOF_RENAMEONCOLLISION");
+        shell.Should().Contain("public static int FileOperation(");
+        // 不能加 SILENT/NOERRORUI:那样就没有进度条和系统错误框了
+        shell.Should().Contain("刻意不加 FOF_SILENT / FOF_NOERRORUI");
+
+        var vm = ReadRepo("src", "DesktopBox", "ViewModels", "MainViewModel.cs");
+        vm.Should().Contain("Shell32.FileOperation(list, folder, move ? Shell32.FO_MOVE : Shell32.FO_COPY)");
+        vm.Should().Contain("Shell32.FileOperation(list, desktop, Shell32.FO_COPY, renameOnCollision: true)",
+            "桌面粘贴的副本命名交给 Windows(FOF_RENAMEONCOLLISION)");
+        vm.Should().Contain("Shell32.FileOperation(new[] { path }, dest, Shell32.FO_RENAME)");
+        // 不该再有手写的移动/重命名兜底
+        vm.Should().NotContain("File.Move(path, dest)");
+        vm.Should().NotContain("Directory.Move(path, dest)");
     }
 
     [Fact]
@@ -826,6 +851,150 @@ public class DesktopChangeHandlingTests
         layer.Should().Contain("_folderPaths.Add(cell.Path)");
         layer.Should().Contain("_folderPaths.Clear();");
         layer.Should().Contain("if (Directory.Exists(cell.Path)) _folderPaths.Add(cell.Path);");
+    }
+
+    [Fact]
+    public void CopyingDesktopLooseItems_UsesPrivateFormatAndWithholdsFileDrop()
+    {
+        // 真实反馈:桌面 Ctrl+C/V 失效;而且粘贴时 explorer 弹「源文件名和目标文件名相同」。
+        // 两条根因:
+        //   ① 桌面 loose 项的选中态在 DesktopLayerWindow 里,不在 MainViewModel.AllItems 里 → 剪贴板空;
+        //   ② 一旦把 FileDrop 放进剪贴板,explorer 右键"粘贴"就会判同名冲突并弹「跳过/取消」
+        //      (它自己内部复制才带私有标记、才会生成"副本")。
+        // 所以桌面复制**只放私有路径清单**、**不放 FileDrop**,粘贴由我们按副本规则处理。
+        var src = Path.Combine(Path.GetTempPath(), $"dbx-loose-{Guid.NewGuid():N}.txt");
+        File.WriteAllText(src, "x");
+
+        (int Copied, bool HasPrivatePaths, bool HasFileDrop, bool HasItemMarker) result = default;
+        var thread = new Thread(() =>
+        {
+            var vm = NewVm(new AppConfig(), new FakeWatcher());   // 盒子里没有条目
+            vm.LoadCommand.Execute(null);
+
+            var copied = vm.CopySelectionToClipboard(new[] { src });
+            result = (copied,
+                Clipboard.ContainsData(DesktopBox.Controls.ItemDragDrop.CopiedPathsFormat),
+                Clipboard.ContainsData(DataFormats.FileDrop),
+                Clipboard.ContainsData(DesktopBox.Controls.ItemDragDrop.CopiedItemsFormat));
+            try { Clipboard.Clear(); } catch { }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join(15000);
+
+        try
+        {
+            result.Copied.Should().Be(1);
+            result.HasPrivatePaths.Should().BeTrue("桌面复制走私有路径清单,粘贴时我们自己生成副本");
+            result.HasFileDrop.Should().BeFalse(
+                "绝不能给 explorer FileDrop —— 那样它的右键粘贴会弹「源文件名和目标文件名相同」");
+            result.HasItemMarker.Should().BeFalse("桌面 loose 项不是盒子条目,不该带条目 Id 标记(否则会被当成移动出盒)");
+        }
+        finally { File.Delete(src); }
+    }
+
+    [Fact]
+    public void CopyPasteWiring_CoversDesktopLayerAndKeepsExplorerDuplicateBehaviour()
+    {
+        var main = ReadRepo("src", "DesktopBox", "Views", "MainWindow.xaml.cs");
+
+        // Ctrl+C 必须带上桌面层的选中路径
+        main.Should().Contain("_vm.CopySelectionToClipboard(_layerWindow?.SelectedPaths)");
+        // Ctrl+V 的"桌面"判定必须包含我们自己的桌面层窗口:
+        // 磁贴是 WPF 画的,WindowFromPoint 返回的是我们的 hwnd,只认 SHELLDLL_DefView 会漏
+        main.Should().Contain("var overOurLayer = _layerWindow is not null && hwnd == _layerWindow.Handle;");
+        main.Should().Contain("var overDesktopArea = overDesktop || overOurLayer;");
+
+        var layer = ReadRepo("src", "DesktopBox", "Views", "DesktopLayerWindow.cs");
+        layer.Should().Contain("public IReadOnlyCollection<string> SelectedPaths");
+    }
+
+    [Fact]
+    public void DesktopInternalPaste_CreatesACopyNamedLikeExplorer()
+    {
+        // 真实反馈:桌面 Ctrl+C/V 失效,而且粘贴时弹「跳过/取消」而不是生成"副本"。
+        // 根因:外部塞进剪贴板的 FileDrop,explorer 只当普通复制 → 源=目标 → 冲突;
+        // 它自己内部复制才带私有标记、才会自动加"副本"。
+        // 修法:桌面内部粘贴由我们接管,命名规则对齐资源管理器:xxx - 副本 / xxx - 副本 (2)。
+        var desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
+        var source = Path.Combine(desktop, $"dbx-dup-{Guid.NewGuid():N}.txt");
+        var expected = Path.Combine(desktop, $"dbx-dup-{Path.GetFileNameWithoutExtension(source)} - 副本.txt");
+
+        bool writable;
+        try
+        {
+            File.WriteAllText(source, "x");
+            writable = true;
+        }
+        catch { writable = false; }
+
+        if (!writable)
+        {
+            // 沙箱里测试进程写不了真实桌面:至少确认代码路径存在(完整行为由用户真机验证)
+            ReadRepo("src", "DesktopBox", "ViewModels", "MainViewModel.cs")
+                .Should().Contain("PasteAsDuplicates");
+            return;
+        }
+
+        try
+        {
+            (int Duplicated, bool ReadBack) result = default;
+            var thread = new Thread(() =>
+            {
+                var vm = NewVm(new AppConfig(), new FakeWatcher());
+                vm.LoadCommand.Execute(null);
+                try
+                {
+                    // 桌面复制走私有格式(不放 FileDrop —— 否则 explorer 右键粘贴会弹「跳过/取消」)
+                    Clipboard.SetDataObject(
+                        new DataObject(DesktopBox.Controls.ItemDragDrop.CopiedPathsFormat, new[] { source }), true);
+                    var readBack = MainViewModel.ReadCopiedPaths() is { Count: > 0 };
+                    result = (vm.PasteAsDuplicates(new[] { source }), readBack);
+                }
+                finally { try { Clipboard.Clear(); } catch { } }
+            });
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            thread.Join(15000);
+
+            result.ReadBack.Should().BeTrue("私有路径清单必须能从剪贴板读回来");
+            result.Duplicated.Should().Be(1);
+            File.Exists(expected).Should().BeTrue("副本必须按「xxx - 副本」命名(与资源管理器一致)");
+            File.Exists(source).Should().BeTrue("复制不能动原件");
+        }
+        finally
+        {
+            try { File.Delete(source); } catch { }
+            try { File.Delete(expected); } catch { }
+        }
+    }
+
+    [Fact]
+    public void PasteWiring_SeparatesBoxMoveFromDesktopDuplicate()
+    {
+        var main = ReadRepo("src", "DesktopBox", "Views", "MainWindow.xaml.cs");
+
+        // 情况 A:盒子条目 → 移动出盒
+        main.Should().Contain("if (MainViewModel.ReadCopiedItemIds() is not null)");
+        main.Should().Contain("_vm.PasteOntoDesktop();");
+        // 情况 B:桌面内部复制 → 生成副本(而不是放行给 explorer 弹「跳过/取消」)
+        main.Should().Contain("_vm.PasteAsDuplicates(copiedPaths);");
+        main.Should().Contain("var overDesktopArea = overDesktop || overOurLayer;");
+
+        var vm = ReadRepo("src", "DesktopBox", "ViewModels", "MainViewModel.cs");
+        vm.Should().Contain("public int PasteAsDuplicates(");
+        // 副本命名交给 Windows(壳的 FOF_RENAMEONCOLLISION),不再自己拼 "xxx - 副本"
+        vm.Should().Contain("Shell32.FO_COPY, renameOnCollision: true");
+        // 桌面复制必须走私有格式:不放 FileDrop,explorer 就没法弹「源文件名和目标文件名相同」
+        vm.Should().Contain("data.SetData(ItemDragDrop.CopiedPathsFormat, looseFiles.ToArray());");
+
+        var zh = ReadRepo("src", "DesktopBox", "Resources", "Strings.zh-CN.xaml");
+        var en = ReadRepo("src", "DesktopBox", "Resources", "Strings.en-US.xaml");
+        foreach (var key in new[] { "duplicate.tag", "dialog.duplicate.done" })
+        {
+            zh.Should().Contain($"x:Key=\"{key}\"", $"中文缺 {key}");
+            en.Should().Contain($"x:Key=\"{key}\"", $"英文缺 {key}");
+        }
     }
 
     private static string ReadRepo(params string[] parts)

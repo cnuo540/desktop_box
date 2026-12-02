@@ -515,21 +515,55 @@ public partial class MainWindow : Window
 
             if (virtualKey == VK_C)
             {
-                // 只有光标压在我们自己的界面上,才把 Ctrl+C 当"复制盒子条目";否则原样放行给别的程序
+                // 只有光标压在我们自己的界面上,才把 Ctrl+C 当"复制盒子/桌面选中项";否则原样放行
                 if (!overOurs) return;
-                var copied = _vm.CopySelectionToClipboard();
-                Services.LogService.Info("MainWindow.Copy", $"Ctrl+C 在界面上:复制 {copied} 项");
+                // 桌面 loose 项的选中态在 DesktopLayerWindow 里(它们不是盒子条目),必须一起带上,
+                // 否则在桌面上按 Ctrl+C 剪贴板是空的 → "Ctrl+C/V 失效"
+                var copied = _vm.CopySelectionToClipboard(_layerWindow?.SelectedPaths);
+                Services.LogService.Info("MainWindow.Copy", $"Ctrl+C 在界面上:复制 {copied} 个文件");
                 return;
             }
 
-            // Ctrl+V:只有剪贴板里是"我们复制的条目"才接管 —— 普通复制粘贴完全不碰
-            if (MainViewModel.ReadCopiedItemIds() is null) return;
-            if (!overDesktop) return;   // 只在桌面上接管(粘贴到文件夹仍走 explorer 的原生复制)
-            var pasted = _vm.PasteOntoDesktop();
-            if (pasted > 0 && _keyboardHook is not null)
+            // 落点算不算"桌面":系统桌面(explorer) **或** 我们自己的桌面层窗口。
+            // 后者是关键 —— 桌面图标是我们画的磁贴,WindowFromPoint 返回的是我们自己的窗口,
+            // 只认 SHELLDLL_DefView 的话就接管不到 → explorer 拿 FileDrop 自己复制 → 源=目标
+            // → 弹"跳过/取消"对话框(真实反馈)。
+            var overOurLayer = _layerWindow is not null && hwnd == _layerWindow.Handle;
+            var overDesktopArea = overDesktop || overOurLayer;
+
+            // 情况 A:剪贴板里是"我们复制的盒子条目" → 粘贴到桌面 = 移动(出盒 + 落桌面)
+            if (MainViewModel.ReadCopiedItemIds() is not null)
             {
-                _keyboardHook.SuppressCurrentKey = true;   // 吞掉,别让 explorer 再原生复制一次
-                Services.LogService.Info("MainWindow.Paste", $"Ctrl+V 桌面:移动 {pasted} 项(已吞掉原生粘贴)");
+                if (!overDesktopArea) return;
+                var pasted = _vm.PasteOntoDesktop();
+                if (pasted > 0 && _keyboardHook is not null)
+                {
+                    _keyboardHook.SuppressCurrentKey = true;   // 吞掉,别让 explorer 再原生复制一次
+                    Services.LogService.Info("MainWindow.Paste", $"Ctrl+V 桌面:移动 {pasted} 项(已吞掉原生粘贴)");
+                }
+                return;
+            }
+
+            // 情况 B:剪贴板里是"我们复制的桌面文件" → 自己生成"xxx - 副本"。
+            // explorer 对外部塞进来的 FileDrop 只会判同名冲突 (源=目标) 并弹「跳过/取消」,
+            // 所以我们复制桌面文件时不放 FileDrop,粘贴也由自己接管。
+            var copiedPaths = MainViewModel.ReadCopiedPaths();
+            if (copiedPaths is null)
+            {
+                // 既不是盒子条目、也不是桌面文件 → 完全是外部复制粘贴,一律不碰
+                return;
+            }
+
+            if (!overDesktopArea) return;
+            var duplicated = _vm.PasteAsDuplicates(copiedPaths);
+            if (duplicated > 0 && _keyboardHook is not null)
+            {
+                _keyboardHook.SuppressCurrentKey = true;
+                Services.LogService.Info("MainWindow.Paste", $"Ctrl+V 桌面:生成 {duplicated} 份副本(已吞掉原生粘贴)");
+            }
+            else
+            {
+                Services.LogService.Info("MainWindow.Paste", "Ctrl+V 桌面:没有生成副本(见 Item.Duplicate 日志)");
             }
         }
         catch (Exception ex)
