@@ -25,9 +25,18 @@ internal sealed class ToastWindow
     private readonly Window _window;
     private readonly DispatcherTimer _timer;
 
+    /// <summary>仅测试用:true 时完全不建窗口。
+    ///
+    /// CI runner 是<b>无交互桌面</b>的服务会话,在那里创建 WPF 窗口会让测试宿主进程直接崩
+    /// (Process terminated. Encountered infinite recursion while looking up
+    ///  resource 'Arg_NullReferenceException' in System.Private.CoreLib)。
+    /// 生产恒为 false。</summary>
+    public static bool SuppressForTests { get; set; }
+
     /// <param name="opacity">整窗不透明度(0~1)。不同提示可以不一样:整理完成 0.5、刷新图标 0.9。</param>
     public static void Show(string message, double opacity = DefaultOpacity)
     {
+        if (SuppressForTests) return;
         if (string.IsNullOrWhiteSpace(message)) return;
 
         // 建 WPF 窗口必须在 STA 线程上 —— 测试宿主/线程池线程会直接抛
