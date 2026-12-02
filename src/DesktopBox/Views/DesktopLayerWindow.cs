@@ -231,6 +231,17 @@ public sealed class DesktopLayerWindow : IDisposable
     /// 所以不在 MainViewModel.AllItems() 里;只查盒子那边会得到空集合 → 复制直接失效。</summary>
     public IReadOnlyCollection<string> SelectedPaths => _selectedPaths.ToArray();
 
+    /// <summary>最近一次选中桌面项的时刻(UTC)。
+    ///
+    /// Ctrl+C 用它做"意图判定":复制文件的意图与鼠标位置无关 —— 用户选中桌面文件后,
+    /// 鼠标可能已经移到浏览器/微信窗口上了,这时按 Ctrl+C 仍然是想复制那些文件。
+    /// 光看光标位置会判成"不关我事"而放行,导致"按了好几次才成功"(真实反馈)。
+    /// 配合 <see cref="SelectionFreshWindow"/> 使用:刚选过就认,避免在别的程序里误接管。</summary>
+    public DateTime? LastSelectUtc { get; private set; }
+
+    /// <summary>刚选中过的判定窗口。</summary>
+    public static readonly TimeSpan SelectionFreshWindow = TimeSpan.FromSeconds(5);
+
     /// <summary>常驻的鼠标钩子:空白处"点别处取消选中"和"拉框多选"都要靠它(见 LowLevelMouseHook)。</summary>
     private readonly Native.LowLevelMouseHook _mouseHook;
 
@@ -560,6 +571,7 @@ public sealed class DesktopLayerWindow : IDisposable
 
         _selectedTiles.Add(host);
         _selectedPaths.Add(path);
+        LastSelectUtc = DateTime.UtcNow;
         host.Background = SelectedBrush;
         host.BorderBrush = SelectedBorderBrush;
         Services.LogService.Info("DesktopLayer.Select", $"加选 {Services.LogService.Truncate(path)}");
@@ -578,6 +590,7 @@ public sealed class DesktopLayerWindow : IDisposable
         }
 
         if (_selectedPaths.Count == 0) return;
+        LastSelectUtc = DateTime.UtcNow;
         Services.LogService.Info("DesktopLayer.Select",
             $"选中 {_selectedPaths.Count} 项,首项={Services.LogService.Truncate(_selectedPaths.First())}");
     }

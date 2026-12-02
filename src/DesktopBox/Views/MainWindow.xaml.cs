@@ -515,21 +515,43 @@ public partial class MainWindow : Window
 
             if (virtualKey == VK_C)
             {
-                // 光标只要落在"我们的界面"或"桌面本身"上就接管:
-                // 只认 overOurs 太窄 —— 选中文件后光标稍微偏到桌面空白处(那片区域归 explorer),
-                // 我们就会放行,而 explorer 又读不懂我们的私有剪贴板格式,两边都没反应(真实反馈)。
-                if (!overOurs && !overDesktop)
+                // 复制意图与光标位置无关:用户选中桌面文件后,鼠标常常已经移到浏览器/微信窗口上了。
+                // 所以除了"光标在桌面区域",还要认"刚选过桌面项"(5 秒内) —— 否则会一路放行,
+                // 表现为"按了好几次 Ctrl+C 才成功"(真实反馈)。
+                var loosePaths = _layerWindow?.SelectedPaths;
+                var looseCount = loosePaths?.Count ?? 0;
+                var recentlySelected = _layerWindow?.LastSelectUtc is { } t
+                    && DateTime.UtcNow - t < Views.DesktopLayerWindow.SelectionFreshWindow;
+
+                if (!overOurs && !overDesktop && !(looseCount > 0 && recentlySelected))
                 {
                     Services.LogService.Info("MainWindow.Copy",
-                        $"Ctrl+C 未接管:光标不桌面区域({cursor.X},{cursor.Y}) cls={cls}");
+                        $"Ctrl+C 未接管:光标不桌面区域({cursor.X},{cursor.Y}) cls={cls},桌面选中 {looseCount} 个,刚选过={recentlySelected}");
                     return;
                 }
-                // 桌面 loose 项的选中态在 DesktopLayerWindow 里(它们不是盒子条目),必须一起带上,
-                // 否则在桌面上按 Ctrl+C 剪贴板是空的 → "Ctrl+C/V 失效"
-                var looseCount = _layerWindow?.SelectedPaths.Count ?? 0;
-                var copied = _vm.CopySelectionToClipboard(_layerWindow?.SelectedPaths);
-                Services.LogService.Info("MainWindow.Copy",
-                    $"Ctrl+C 在界面上:复制 {copied} 个文件(桌面选中 {looseCount} 个,overOurs={overOurs},overDesktop={overDesktop})");
+
+                // ⚠️ 绝不能在键盘钩子回调里同步写剪贴板:
+                // SetDataObject 会走 OleFlushClipboard,它会泵消息 → 钩子回调里泵消息会把
+                // 钩子卡死,系统超时(默认 300ms)后直接摘除钩子,之后所有快捷键都失效
+                // (实测:改成同步后"粘贴彻底没反应,比之前更糟")。
+                // 正确做法:回调里只取快照 + 用最高优先级派发,让它在下一个消息循环立即执行。
+                var overOursAtPress = overOurs;
+                var overDesktopAtPress = overDesktop;
+                _ = Application.Current?.Dispatcher?.BeginInvoke(
+                    System.Windows.Threading.DispatcherPriority.Send,
+                    new Action(() =>
+                    {
+                        try
+                        {
+                            var copied = _vm.CopySelectionToClipboard(loosePaths);
+                            Services.LogService.Info("MainWindow.Copy",
+                                $"Ctrl+C:复制 {copied} 个文件(桌面选中 {looseCount} 个,overOurs={overOursAtPress},overDesktop={overDesktopAtPress})");
+                        }
+                        catch (Exception ex)
+                        {
+                            App.LogError(ex, "MainWindow.CtrlC");
+                        }
+                    }));
                 return;
             }
 

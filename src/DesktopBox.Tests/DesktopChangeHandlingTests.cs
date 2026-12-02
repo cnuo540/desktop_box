@@ -864,14 +864,13 @@ public class DesktopChangeHandlingTests
     }
 
     [Fact]
-    public void CopyingDesktopLooseItems_UsesPrivateFormatAndWithholdsFileDrop()
+    public void CopyingDesktopLooseItems_PutsBothFileDropAndPrivateFormat()
     {
-        // 真实反馈:桌面 Ctrl+C/V 失效;而且粘贴时 explorer 弹「源文件名和目标文件名相同」。
-        // 两条根因:
-        //   ① 桌面 loose 项的选中态在 DesktopLayerWindow 里,不在 MainViewModel.AllItems 里 → 剪贴板空;
-        //   ② 一旦把 FileDrop 放进剪贴板,explorer 右键"粘贴"就会判同名冲突并弹「跳过/取消」
-        //      (它自己内部复制才带私有标记、才会生成"副本")。
-        // 所以桌面复制**只放私有路径清单**、**不放 FileDrop**,粘贴由我们按副本规则处理。
+        // 两条真实反馈叠加后的最终形态:
+        //   ① 桌面 Ctrl+C 曾完全失效 → 桌面 loose 项的选中态在 DesktopLayerWindow 里,必须一起带上;
+        //   ② 只放私有格式又导致"桌面复制 → 微信粘贴"没内容 → **FileDrop 必须放**(外部程序只认它),
+        //      同时放 CopiedPathsFormat,让我们的 Ctrl+V 认出"这是桌面复制的"并生成副本,
+        //      从而不落到 explorer 的同名冲突分支。
         var src = Path.Combine(Path.GetTempPath(), $"dbx-loose-{Guid.NewGuid():N}.txt");
         File.WriteAllText(src, "x");
 
@@ -895,9 +894,10 @@ public class DesktopChangeHandlingTests
         try
         {
             result.Copied.Should().Be(1);
-            result.HasPrivatePaths.Should().BeTrue("桌面复制走私有路径清单,粘贴时我们自己生成副本");
-            result.HasFileDrop.Should().BeFalse(
-                "绝不能给 explorer FileDrop —— 那样它的右键粘贴会弹「源文件名和目标文件名相同」");
+            result.HasFileDrop.Should().BeTrue(
+                "外部程序(微信/QQ/资源管理器)只认 FileDrop —— 少了它粘贴过去就是空的");
+            result.HasPrivatePaths.Should().BeTrue(
+                "还要带私有清单,我们的 Ctrl+V 靠它接管并生成副本,不进 explorer 的冲突分支");
             result.HasItemMarker.Should().BeFalse("桌面 loose 项不是盒子条目,不该带条目 Id 标记(否则会被当成移动出盒)");
         }
         finally { File.Delete(src); }
@@ -908,8 +908,9 @@ public class DesktopChangeHandlingTests
     {
         var main = ReadRepo("src", "DesktopBox", "Views", "MainWindow.xaml.cs");
 
-        // Ctrl+C 必须带上桌面层的选中路径
-        main.Should().Contain("_vm.CopySelectionToClipboard(_layerWindow?.SelectedPaths)");
+        // Ctrl+C 必须带上桌面层的选中路径;且只能在钩子回调之外执行(见下一条守卫)
+        main.Should().Contain("_vm.CopySelectionToClipboard(loosePaths)");
+        main.Should().Contain("DispatcherPriority.Send", "钩子里只派发,立即执行");
         // Ctrl+V 的"桌面"判定必须包含我们自己的桌面层窗口:
         // 磁贴是 WPF 画的,WindowFromPoint 返回的是我们的 hwnd,只认 SHELLDLL_DefView 会漏
         main.Should().Contain("var overOurLayer = _layerWindow is not null && hwnd == _layerWindow.Handle;");
@@ -1006,6 +1007,49 @@ public class DesktopChangeHandlingTests
             zh.Should().Contain($"x:Key=\"{key}\"", $"中文缺 {key}");
             en.Should().Contain($"x:Key=\"{key}\"", $"英文缺 {key}");
         }
+    }
+
+    [Fact]
+    public void ClipboardWritesRetryBecauseWechatHoldsTheClipboardOpen()
+    {
+        // 真实反馈:桌面 Ctrl+C → 微信 Ctrl+V,前 3 次都没成功、第 4 次才行。
+        // 真机日志:
+        //   WARN [Item.Copy] OpenClipboard 失败 (0x800401D0 (CLIPBRD_E_CANT_OPEN))
+        //   INFO [MainWindow.Copy] Ctrl+C 在界面上:复制 0 个文件(桌面选中 1 个)
+        // 微信会长时间钉住剪贴板(轮询),我们一次失败就放弃 → 剪贴板还是旧内容 → 微信里粘不出东西。
+        // 约束:① 读写都要对 CLIPBRD_E_CANT_OPEN 重试;② Ctrl+C 不能阻塞在键盘钩子回调里。
+        var helper = ReadRepo("src", "DesktopBox", "Services", "ClipboardHelper.cs");
+        helper.Should().Contain("0x800401D0", "要专门识别剪贴板被占用");
+        helper.Should().Contain("public static bool TrySet(");
+        helper.Should().Contain("public static object? TryGet(");
+        helper.Should().Contain("Thread.Sleep(", "失败要短间隔重试,而不是直接放弃");
+
+        var vm = ReadRepo("src", "DesktopBox", "ViewModels", "MainViewModel.cs");
+        vm.Should().Contain("ClipboardHelper.TrySet(data, attempts)");
+        vm.Should().Contain("ClipboardHelper.TryGet(ItemDragDrop.CopiedPathsFormat)");
+        vm.Should().Contain("ClipboardHelper.TryGet(ItemDragDrop.CopiedItemsFormat)");
+
+        var main = ReadRepo("src", "DesktopBox", "Views", "MainWindow.xaml.cs");
+        main.Should().Contain("DispatcherPriority.Send", "钩子回调里只能派发,且要最高优先级立即执行");
+        main.Should().Contain("绝不能在键盘钩子回调里同步写剪贴板",
+            "SetDataObject(copy:true) 会泵消息,在钩子里会把钩子卡死并被系统摘除");
+    }
+
+    [Fact]
+    public void CtrlCUsesSelectionIntentNotJustCursorPosition()
+    {
+        // 真实反馈:桌面选中 → Ctrl+C → 微信 Ctrl+V,连续试 4 次才成功。
+        // 真机日志显示那 4 次都是「光标不桌面区域 ... cls=Chrome_RenderWidgetHostHWND」——
+        // 用户选中文件后鼠标移到了浏览器/微信窗口上,而判定只看光标 → 全被放行。
+        // 复制文件的意图和光标在哪无关:刚选中过(5 秒内)就该接管。
+        var layer = ReadRepo("src", "DesktopBox", "Views", "DesktopLayerWindow.cs");
+        layer.Should().Contain("public DateTime? LastSelectUtc { get; private set; }");
+        layer.Should().Contain("SelectionFreshWindow");
+        layer.Should().Contain("LastSelectUtc = DateTime.UtcNow;");
+
+        var main = ReadRepo("src", "DesktopBox", "Views", "MainWindow.xaml.cs");
+        main.Should().Contain("recentlySelected");
+        main.Should().Contain("!(looseCount > 0 && recentlySelected)", "刚选过桌面项也要接管 Ctrl+C");
     }
 
     private static string ReadRepo(params string[] parts)

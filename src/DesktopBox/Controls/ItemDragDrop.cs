@@ -66,13 +66,12 @@ public static class ItemDragDrop
     /// 这样既能让"盒子→桌面"像拖拽一样是移动,又不会误伤系统里正常的复制粘贴。</summary>
     public const string CopiedItemsFormat = "DesktopBox.CopiedItemIds";
 
-    /// <summary>Ctrl+C 复制**桌面上的文件**时放进剪贴板的路径清单(string[])。
+    /// <summary>Ctrl+C 复制**桌面上的文件**时,额外放进剪贴板的路径清单(string[]),用于让我们的
+    /// Ctrl+V 认出"这是从桌面复制的",从而自己生成"xxx - 副本"。没有它的话,桌面粘贴会落到
+    /// explorer 手里 —— 而它对"外部塞进来的 FileDrop、源=目标"只会判同名冲突、弹「跳过/取消」。
     ///
-    /// 为什么桌面内部复制要走私有格式、**不放** FileDrop:
-    /// explorer 接到外部塞进来的 FileDrop 后,右键"粘贴"时只当普通复制 → 源目录 = 目标目录
-    /// → 直接报"源文件名和目标文件名相同"并弹「跳过/取消」;它自己内部复制才带私有标记、
-    /// 才会自动生成"xxx - 副本"。所以我们干脆不给它 FileDrop,粘贴由自己按副本规则处理 ——
-    /// 这样右键粘贴也不会再弹那个框。要复制到别的文件夹请用拖拽(拖拽载荷里有 FileDrop)。</summary>
+    /// 注意:FileDrop 仍然要放(微信/QQ/资源管理器/邮件客户端只认它)。两个格式并存,
+    /// 谁接管由"光标落在哪"决定:在桌面上我们接管,在别的程序里对方读 FileDrop 正常工作。</summary>
     public const string CopiedPathsFormat = "DesktopBox.CopiedPaths";
 
     /// <summary>多选拖拽时的整组 id(第一个是鼠标按住的那个)。落点优先看它,没有才退回单个。</summary>

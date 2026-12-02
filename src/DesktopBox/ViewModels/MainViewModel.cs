@@ -1245,7 +1245,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// 粘贴到桌面时按"移动"(出盒)由我们处理;桌面 loose 项不带标记 →
     /// 交给 explorer 原生复制,它会自己生成"xxx - 副本"(用户要的行为)。
     /// 返回放进去的文件条数。</summary>
-    public int CopySelectionToClipboard(IReadOnlyCollection<string>? looseDesktopPaths = null)
+    public int CopySelectionToClipboard(IReadOnlyCollection<string>? looseDesktopPaths = null, int attempts = 8)
     {
         var items = GetSelectedItems();
 
@@ -1272,44 +1272,35 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         if (items.Count == 0 && looseFiles.Count == 0) return 0;
 
-        try
-        {
-            var data = new DataObject();
-            if (boxFiles.Count > 0)
-            {
-                data.SetData(DataFormats.FileDrop, boxFiles.ToArray());
-                data.SetData(ItemDragDrop.CopiedItemsFormat, items.Select(i => i.Id).ToArray());
-            }
-            if (looseFiles.Count > 0)
-            {
-                data.SetData(ItemDragDrop.CopiedPathsFormat, looseFiles.ToArray());
-            }
+        var data = new DataObject();
 
-            Clipboard.SetDataObject(data, copy: true);
-            Services.LogService.Info("Item.Copy",
-                $"复制:盒内 {boxFiles.Count} 个文件 / 桌面 {looseFiles.Count} 个(桌面走私有格式,不给 explorer FileDrop)");
-            return boxFiles.Count + looseFiles.Count;
-        }
-        catch (Exception ex)
-        {
-            Services.LogService.Warn("Item.Copy", Services.LogService.Truncate(ex.Message, 160));
-            return 0;
-        }
+        // FileDrop 必须放:微信/QQ/资源管理器/邮件客户端等外部程序只认它。
+        // (v1.7.46 曾为了绕开 explorer 的同名冲突而完全不放,导致"桌面复制 → 微信粘贴"
+        //  完全没内容可粘 —— 真实反馈。)
+        var allFiles = boxFiles.Concat(looseFiles).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (allFiles.Count > 0) data.SetData(DataFormats.FileDrop, allFiles.ToArray());
+
+        // 盒内条目:带条目 Id → 粘贴到桌面时按"移动出盒"处理
+        if (items.Count > 0) data.SetData(ItemDragDrop.CopiedItemsFormat, items.Select(i => i.Id).ToArray());
+
+        // 桌面文件:带路径清单 → 我们的 Ctrl+V 认它并生成"副本"(不进 explorer 的冲突分支)
+        if (looseFiles.Count > 0) data.SetData(ItemDragDrop.CopiedPathsFormat, looseFiles.ToArray());
+
+        // 用带重试的写入:微信等程序会长时间占着剪贴板,一次失败就放弃会表现为"复制没反应"。
+        // attempts 参数让调用方决定要不要重试:钩子回调里先同步试 1 次(剪贴板立刻可用),
+        // 失败再投递到消息队列重试 —— 否则用户按完 Ctrl+C 立刻切到微信粘贴会粘到旧内容。
+        if (!ClipboardHelper.TrySet(data, attempts)) return 0;
+
+        Services.LogService.Info("Item.Copy",
+            $"复制:盒内 {boxFiles.Count} 个 / 桌面 {looseFiles.Count} 个,共放 {allFiles.Count} 个到剪贴板");
+        return boxFiles.Count + looseFiles.Count;
     }
 
     /// <summary>读剪贴板里"我们复制的桌面文件路径清单";不是我们复制过桌面文件则返回 null。</summary>
     public static List<string>? ReadCopiedPaths()
     {
-        try
-        {
-            if (!Clipboard.ContainsData(ItemDragDrop.CopiedPathsFormat)) return null;
-            if (Clipboard.GetData(ItemDragDrop.CopiedPathsFormat) is string[] paths && paths.Length > 0)
-                return paths.ToList();
-        }
-        catch (Exception ex)
-        {
-            Services.LogService.Warn("Item.Copy.Read", Services.LogService.Truncate(ex.Message, 120));
-        }
+        if (ClipboardHelper.TryGet(ItemDragDrop.CopiedPathsFormat) is string[] paths && paths.Length > 0)
+            return paths.ToList();
         return null;
     }
 
@@ -1373,12 +1364,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// <summary>剪贴板里"由我们复制出来的条目 Id"集合;不是我们复制的返回 null。</summary>
     public static List<Guid>? ReadCopiedItemIds()
     {
-        try
-        {
-            if (!Clipboard.ContainsData(ItemDragDrop.CopiedItemsFormat)) return null;
-            if (Clipboard.GetData(ItemDragDrop.CopiedItemsFormat) is Guid[] ids) return ids.ToList();
-        }
-        catch { /* 剪贴板被占用/格式异常:当作没复制过 */ }
+        if (ClipboardHelper.TryGet(ItemDragDrop.CopiedItemsFormat) is Guid[] ids && ids.Length > 0)
+            return ids.ToList();
         return null;
     }
 
