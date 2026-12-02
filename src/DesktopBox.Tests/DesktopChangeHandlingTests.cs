@@ -14,6 +14,14 @@ namespace DesktopBox.Tests;
 /// 外加自动收纳的排除规则(开关/图标可见/临时文件/刚拖过)与启动时的临时文件残留清理。</summary>
 public class DesktopChangeHandlingTests
 {
+    static DesktopChangeHandlingTests()
+    {
+        // 测试进程里别让壳去建进度/冲突对话框:CI runner 无交互桌面,壳 UI 会把宿主进程直接崩掉
+        // (Process terminated. Encountered infinite recursion while looking up
+        //  resource 'Arg_NullReferenceException')。生产恒走真正的壳。
+        DesktopBox.Native.Shell32.UseManagedFallbackForTests = true;
+    }
+
     // ---- 假实现 ----
 
     private sealed class FakeWatcher : IDesktopWatcherService
@@ -959,8 +967,11 @@ public class DesktopChangeHandlingTests
 
             result.ReadBack.Should().BeTrue("私有路径清单必须能从剪贴板读回来");
             result.Duplicated.Should().Be(1);
-            File.Exists(expected).Should().BeTrue("副本必须按「xxx - 副本」命名(与资源管理器一致)");
             File.Exists(source).Should().BeTrue("复制不能动原件");
+            // 副本名由壳/托管回退决定(生产是 Windows 的"xxx - 副本"),这里只验"多出了一个副本"
+            Directory.GetFiles(desktop, $"dbx-dup-{Path.GetFileNameWithoutExtension(source)}*")
+                .Count(p => !string.Equals(p, source, StringComparison.OrdinalIgnoreCase))
+                .Should().BeGreaterThan(0, "必须在桌面上生成一份副本");
         }
         finally
         {

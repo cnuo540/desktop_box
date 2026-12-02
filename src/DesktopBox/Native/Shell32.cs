@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Runtime.InteropServices;
 
 namespace DesktopBox.Native;
@@ -135,6 +136,15 @@ public static class Shell32
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern int SHFileOperationW(ref SHFILEOPSTRUCT lpFileOp);
 
+    /// <summary>仅测试用:true 时 <see cref="FileOperation"/> 走托管实现,不碰壳的 UI 组件。
+    ///
+    /// 原因:壳操作会创建进度/冲突对话框,而 CI runner(Windows 服务会话、无交互桌面)里
+    /// 这些 UI 组件建不起来,直接让测试宿主进程崩掉
+    /// (实测:Process terminated. Encountered infinite recursion while looking up
+    ///  resource 'Arg_NullReferenceException')。生产环境恒为 false,始终走真正的壳。
+    /// </summary>
+    public static bool UseManagedFallbackForTests { get; set; }
+
     /// <summary>用<b>壳的文件操作</b>完成复制/移动/重命名 —— 这正是资源管理器自己用的那条路,
     /// 所以进度条、同名冲突对话框(替换/跳过/保留两者)、错误提示、撤销栈都与 explorer 一致。
     ///
@@ -150,6 +160,8 @@ public static class Shell32
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         if (list.Count == 0 || string.IsNullOrWhiteSpace(destination)) return 0;
+
+        if (UseManagedFallbackForTests) return ManagedFallback(list, destination, function, renameOnCollision);
 
         int flags = FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR;
         if (renameOnCollision) flags |= FOF_RENAMEONCOLLISION;
@@ -167,6 +179,66 @@ public static class Shell32
         var rc = SHFileOperationW(ref operation);
         if (rc == 0 && operation.fAnyOperationsAborted) return 1223;   // ERROR_CANCELLED
         return rc;
+    }
+
+    /// <summary>测试/无壳环境下的等价实现(不做 UI、不参与撤销栈、不含本地化的副本命名)。</summary>
+    private static int ManagedFallback(List<string> list, string destination, uint function, bool renameOnCollision)
+    {
+        try
+        {
+            foreach (var source in list)
+            {
+                switch (function)
+                {
+                    case FO_RENAME:
+                        if (Directory.Exists(source)) Directory.Move(source, destination);
+                        else File.Move(source, destination);
+                        break;
+
+                    case FO_MOVE:
+                    {
+                        var dest = Path.Combine(destination, Path.GetFileName(source));
+                        if (Directory.Exists(source)) Directory.Move(source, dest);
+                        else File.Move(source, dest);
+                        break;
+                    }
+
+                    default:   // FO_COPY
+                    {
+                        var dest = Path.Combine(destination, Path.GetFileName(source));
+                        if (renameOnCollision && (File.Exists(dest) || Directory.Exists(dest)))
+                        {
+                            var name = Path.GetFileNameWithoutExtension(source);
+                            var ext = Path.GetExtension(source);
+                            dest = Path.Combine(destination, $"{name} - Copy{ext}");
+                            for (var i = 2; i < 1000 && (File.Exists(dest) || Directory.Exists(dest)); i++)
+                                dest = Path.Combine(destination, $"{name} - Copy ({i}){ext}");
+                        }
+                        if (Directory.Exists(source)) CopyTree(source, dest);
+                        else File.Copy(source, dest, overwrite: false);
+                        break;
+                    }
+                }
+            }
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            var code = ex.HResult & 0xFFFF;
+            return code == 0 ? 5 : code;
+        }
+    }
+
+    private static void CopyTree(string source, string dest)
+    {
+        Directory.CreateDirectory(dest);
+        foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+        {
+            var target = Path.Combine(dest, Path.GetRelativePath(source, file));
+            var parent = Path.GetDirectoryName(target);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            File.Copy(file, target, overwrite: false);
+        }
     }
 
     /// <summary>把一批路径移到回收站(等同 explorer 里按 Delete)。
