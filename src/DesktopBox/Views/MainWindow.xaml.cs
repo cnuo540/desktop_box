@@ -515,12 +515,21 @@ public partial class MainWindow : Window
 
             if (virtualKey == VK_C)
             {
-                // 只有光标压在我们自己的界面上,才把 Ctrl+C 当"复制盒子/桌面选中项";否则原样放行
-                if (!overOurs) return;
+                // 光标只要落在"我们的界面"或"桌面本身"上就接管:
+                // 只认 overOurs 太窄 —— 选中文件后光标稍微偏到桌面空白处(那片区域归 explorer),
+                // 我们就会放行,而 explorer 又读不懂我们的私有剪贴板格式,两边都没反应(真实反馈)。
+                if (!overOurs && !overDesktop)
+                {
+                    Services.LogService.Info("MainWindow.Copy",
+                        $"Ctrl+C 未接管:光标不桌面区域({cursor.X},{cursor.Y}) cls={cls}");
+                    return;
+                }
                 // 桌面 loose 项的选中态在 DesktopLayerWindow 里(它们不是盒子条目),必须一起带上,
                 // 否则在桌面上按 Ctrl+C 剪贴板是空的 → "Ctrl+C/V 失效"
+                var looseCount = _layerWindow?.SelectedPaths.Count ?? 0;
                 var copied = _vm.CopySelectionToClipboard(_layerWindow?.SelectedPaths);
-                Services.LogService.Info("MainWindow.Copy", $"Ctrl+C 在界面上:复制 {copied} 个文件");
+                Services.LogService.Info("MainWindow.Copy",
+                    $"Ctrl+C 在界面上:复制 {copied} 个文件(桌面选中 {looseCount} 个,overOurs={overOurs},overDesktop={overDesktop})");
                 return;
             }
 
@@ -534,7 +543,12 @@ public partial class MainWindow : Window
             // 情况 A:剪贴板里是"我们复制的盒子条目" → 粘贴到桌面 = 移动(出盒 + 落桌面)
             if (MainViewModel.ReadCopiedItemIds() is not null)
             {
-                if (!overDesktopArea) return;
+                if (!overDesktopArea)
+                {
+                    Services.LogService.Info("MainWindow.Paste",
+                        $"Ctrl+V 未接管(盒子条目):光标不在桌面区域({cursor.X},{cursor.Y}) cls={cls}");
+                    return;
+                }
                 var pasted = _vm.PasteOntoDesktop();
                 if (pasted > 0 && _keyboardHook is not null)
                 {
@@ -551,10 +565,17 @@ public partial class MainWindow : Window
             if (copiedPaths is null)
             {
                 // 既不是盒子条目、也不是桌面文件 → 完全是外部复制粘贴,一律不碰
+                Services.LogService.Info("MainWindow.Paste",
+                    $"Ctrl+V 未接管:剪贴板里没有我们的标记 cls={cls}");
                 return;
             }
 
-            if (!overDesktopArea) return;
+            if (!overDesktopArea)
+            {
+                Services.LogService.Info("MainWindow.Paste",
+                    $"Ctrl+V 未接管(桌面文件 {copiedPaths.Count} 个):光标不在桌面区域({cursor.X},{cursor.Y}) cls={cls}");
+                return;
+            }
             var duplicated = _vm.PasteAsDuplicates(copiedPaths);
             if (duplicated > 0 && _keyboardHook is not null)
             {
